@@ -40,7 +40,9 @@ package usb_ulpi_pkg;
   // FUNC_CTRL
   parameter int unsigned FUNC_CTRL_XCVRSELECT = 0;  // [1:0]
   parameter logic [1:0]  XCVRSELECT_FS        = 2'b01;
-  parameter int unsigned FUNC_CTRL_TERMSELECT = 2;  // the D+ pull-up for an FS device
+  parameter logic [1:0]  XCVRSELECT_LS        = 2'b10;
+  parameter int unsigned FUNC_CTRL_TERMSELECT = 2;  // the D+ pull-up for an FS device; a host
+                                                    // sets it too (ULPI Table 41)
   parameter int unsigned FUNC_CTRL_OPMODE     = 3;  // [4:3], 0 normal
   parameter int unsigned FUNC_CTRL_RESET      = 5;
   parameter int unsigned FUNC_CTRL_SUSPENDM   = 6;
