@@ -35,6 +35,9 @@
 // detection, so a low-speed device's resume K, which looks like full-speed idle, is not taken
 // for a new device.
 //
+// With DropTxEcho set, the receive outputs hide the echo of the controller's own transmit, for a
+// controller that would otherwise hear it (see the echo section below).
+//
 // RESETB and a watchdog run on a free-running reference clock, since the PHY's clock only starts
 // after reset: if the link isn't set up within TimeoutRefCycles, or the PHY's clock stops for
 // that long once it is, the PHY is reset again, as often as it takes.
@@ -49,6 +52,10 @@ module usb_ulpi_fs_serial
 #(
   // Role: 0 device (usbdev), 1 host (a host controller's root port); static
   parameter bit          Host             = 1'b0,
+  // Hide the echo of the controller's own transmit from its receive inputs: for a controller
+  // that listens as soon as it stops driving, such as SpinalHDL's UsbOhci (usbdev doesn't need
+  // it). A property of the controller, not of the role; static
+  parameter bit          DropTxEcho       = 1'b0,
   // RESETB low time, in clk_ref_i cycles (the TUSB1210 needs at least 200 ns)
   parameter int unsigned ResetRefCycles   = 16,
   // Time from RESETB high (or from an error) to a PHY reset, in clk_ref_i cycles, unless the
@@ -62,7 +69,7 @@ module usb_ulpi_fs_serial
   parameter int unsigned PollCycles       = 60000,
   // Bit of a free-running ulpi_clk_i counter shown on debug_o[7] (24: about 1.8 Hz at 60 MHz)
   parameter int unsigned AliveBit         = 24,
-  // Host: the longest the receive outputs stay idle after a transmit while its echo shows
+  // DropTxEcho: the longest the receive outputs stay idle after a transmit while its echo shows
   // activity but no end of packet, in ulpi_clk_i cycles (40: 8 full-speed bit times). Only a
   // guard against staying blanked: with no end of packet on the line the device has no packet
   // to answer, so no reply is hidden and the value hardly matters.
@@ -154,9 +161,7 @@ module usb_ulpi_fs_serial
   localparam int unsigned ECHO_CNT_W = $clog2(EchoMaxCycles + 1);
   localparam int unsigned SPD_CNT_W  = $clog2(SpeedIdleCycles + SpeedSe0Cycles + 1);
 
-  ///////////////////////////////////////////
-  // Reference clock: RESETB and watchdog //
-  ///////////////////////////////////////////
+  // Reference clock: RESETB and watchdog
 
   logic                 ready_ref, clk_chk_ref, clk_chk_ref_q, clk_seen;
   logic                 resetb_q;
@@ -203,9 +208,7 @@ module usb_ulpi_fs_serial
   end
   assign clk_seen = clk_chk_ref != clk_chk_ref_q;
 
-  ///////////////////////////////////
-  // ULPI clock: reset and inputs //
-  ///////////////////////////////////
+  // ULPI clock: reset and inputs
 
   // The link is held in reset while RESETB is low.
   logic rst_ulpi_n;
@@ -246,9 +249,7 @@ module usb_ulpi_fs_serial
   logic bus_free;
   assign bus_free = !ulpi_dir_i && !dir_q;
 
-  ///////////////////////////////////////
-  // Register access (ULPI 3.8.3.1)   //
-  ///////////////////////////////////////
+  // Register access (ULPI 3.8.3.1)
 
   typedef enum logic [2:0] {
     AccIdle,
@@ -339,9 +340,7 @@ module usb_ulpi_fs_serial
     endcase
   end
 
-  ////////////////
-  // Link FSM  //
-  ////////////////
+  // Link FSM
 
   typedef enum logic [3:0] {
     StWaitPhy,   // wait for the PHY to give up the bus after reset
@@ -364,9 +363,11 @@ module usb_ulpi_fs_serial
 
   state_e                state_d, state_q;
   logic                  stp_d, stp_q;
-  logic                  drive_en_d, drive_en_q;     // link may drive the bus in synchronous mode
-  logic                  serial_drive_d, serial_drive_q; // link drives DATA0-2 (serial mode)
-  logic                  serial_live_d, serial_live_q;   // DATA0-2 and DATA4-6 are usbdev's
+  // drive_en: the link may drive the bus in synchronous mode; serial_drive: the link drives
+  // DATA0-2 (serial mode); serial_live: DATA0-2 and DATA4-6 are usbdev's
+  logic                  drive_en_d, drive_en_q;
+  logic                  serial_drive_d, serial_drive_q;
+  logic                  serial_live_d, serial_live_q;
   logic                  sess_d, sess_q;
   logic                  pullup_d, pullup_q;         // pull-up as written to the PHY
   logic                  ctl_val_d, ctl_val_q;       // pull-up (host: port power) being written
@@ -494,8 +495,8 @@ module usb_ulpi_fs_serial
         end
       end
       StWrCtl: begin
-        acc_req   = 1'b1;
-        acc_addr  = CTL_REG;
+        acc_req  = 1'b1;
+        acc_addr = CTL_REG;
         if (Host) begin
           acc_wdata = ctl_val_q ? OTG_CTRL_HOST_ON : OTG_CTRL_HOST_OFF;
         end else begin
@@ -507,7 +508,7 @@ module usb_ulpi_fs_serial
           if (!ctl_val_q) begin
             fault_d = 1'b0;
           end
-          state_d  = StSync;
+          state_d = StSync;
         end
       end
       StWrFunc: begin
@@ -625,7 +626,7 @@ module usb_ulpi_fs_serial
       serial_live_q  <= 1'b0;
       sess_q         <= 1'b0;
       pullup_q       <= 1'b0;
-      ctl_val_q     <= 1'b0;
+      ctl_val_q      <= 1'b0;
       exit_int_q     <= 1'b0;
       int_armed_q    <= 1'b0;
       ready_q        <= 1'b0;
@@ -647,7 +648,7 @@ module usb_ulpi_fs_serial
       serial_live_q  <= serial_live_d;
       sess_q         <= sess_d;
       pullup_q       <= pullup_d;
-      ctl_val_q     <= ctl_val_d;
+      ctl_val_q      <= ctl_val_d;
       exit_int_q     <= exit_int_d;
       int_armed_q    <= int_armed_d;
       ready_q        <= ready_d;
@@ -680,9 +681,7 @@ module usb_ulpi_fs_serial
     .q_o    ({ready_ref, clk_chk_ref})
   );
 
-  ///////////////////////
-  // Pins and usbdev  //
-  ///////////////////////
+  // Pins and usbdev
 
   // Serial mode TX: either usbdev's D/SE0 outputs or its D+/D- outputs, as usbdev's
   // tx_use_d_se0 says. While leaving serial mode TX_ENABLE is held low.
@@ -701,35 +700,39 @@ module usb_ulpi_fs_serial
   assign ulpi_data_oe_o = serial_drive_q ? 8'b0000_0111 : {8{sync_oe}};
   assign ulpi_stp_o     = stp_q;
 
-  // Host: the echo of a transmit. In serial mode the PHY's receivers see the line while the link
-  // drives it, and the round trip through the pads and the PHY delays that echo. A device
-  // controller such as usbdev copes, but a host controller listens for the device's reply as
-  // soon as it stops driving, and SpinalHDL's UsbOhci then decodes the tail of its own packet.
-  // So the receive outputs show the line as it was before the transmit, from the start of the
-  // transmit until its echoed end of packet (SE0, then idle) has passed. If the transmit showed
-  // no echo at all they are released at once. A reply can't arrive before the echoed end of
-  // packet: the echo comes from the near end of the cable, and the device answers only after the
-  // end of packet has reached it. EchoMaxCycles ends the wait for an echo with no end of packet
-  // (a garbled echo, or a line that settles to another idle), when no reply is coming.
-  logic       echo_blank;
-  logic [1:0] rx_idle;   // {D+, D-} before the transmit
-  if (Host) begin : gen_echo
-    logic       rx_dp_sync, rx_dm_sync, rx_se0, rx_is_idle;
-    logic       echo_d, echo_q, act_d, act_q, se0_d, se0_q;
-    logic [1:0] idle_d, idle_q;
+  // The PHY's D+/D- receivers in the ulpi_clk_i domain, for the echo blanking and the speed
+  // detection.
+  logic rx_dp_sync, rx_dm_sync, rx_se0;
+  prim_flop_2sync #(
+    .Width (2)
+  ) u_rx_sync (
+    .clk_i  (ulpi_clk_i),
+    .rst_ni (rst_ulpi_n),
+    .d_i    ({ulpi_data_i[SERIAL_RX_DP], ulpi_data_i[SERIAL_RX_DM]}),
+    .q_o    ({rx_dp_sync, rx_dm_sync})
+  );
+  assign rx_se0 = !rx_dp_sync && !rx_dm_sync;
+
+  // DropTxEcho: the echo of a transmit. In serial mode the PHY's receivers see the line while the
+  // link drives it, and the round trip through the pads and the PHY delays that echo. usbdev
+  // copes, but a controller that listens for the reply as soon as it stops driving, such as
+  // SpinalHDL's UsbOhci, decodes the tail of its own packet. So the receive outputs show the line
+  // as it was before the transmit, from the start of the transmit until its echoed end of packet
+  // (SE0, then idle) has passed. If the transmit showed no echo at all they are released at once.
+  // A reply can't arrive before the echoed end of packet: the echo comes from the near end of the
+  // cable, and the device answers only after the end of packet has reached it. EchoMaxCycles ends
+  // the wait for an echo with no end of packet (a garbled echo, or a line that settles to another
+  // idle), when no reply is coming.
+  logic       echo_blank;  // the receive outputs show rx_idle
+  logic       echo_busy;   // a transmit or its echo is on the line (registered)
+  logic [1:0] rx_idle;     // {D+, D-} before the transmit
+  if (DropTxEcho) begin : gen_droptxecho
+    logic                  rx_is_idle;
+    logic                  echo_d, echo_q, act_d, act_q, se0_d, se0_q;
+    logic [1:0]            idle_d, idle_q;
     logic [ECHO_CNT_W-1:0] echo_cnt_d, echo_cnt_q;
 
-    prim_flop_2sync #(
-      .Width (2)
-    ) u_rx_sync (
-      .clk_i  (ulpi_clk_i),
-      .rst_ni (rst_ulpi_n),
-      .d_i    ({ulpi_data_i[SERIAL_RX_DP], ulpi_data_i[SERIAL_RX_DM]}),
-      .q_o    ({rx_dp_sync, rx_dm_sync})
-    );
-
-    assign rx_se0     = !rx_dp_sync && !rx_dm_sync;
-    assign rx_is_idle = {rx_dp_sync, rx_dm_sync} == idle_q;
+    assign rx_is_idle = ({rx_dp_sync, rx_dm_sync} == idle_q);
 
     always_comb begin
       echo_d     = echo_q;
@@ -746,7 +749,7 @@ module usb_ulpi_fs_serial
         echo_cnt_d = '0;
       end else if (echo_q) begin
         if (!act_q || (se0_q && rx_is_idle) ||
-            echo_cnt_q == ECHO_CNT_W'(EchoMaxCycles)) begin
+            (echo_cnt_q == ECHO_CNT_W'(EchoMaxCycles))) begin
           echo_d = 1'b0;
           act_d  = 1'b0;
           se0_d  = 1'b0;
@@ -781,29 +784,38 @@ module usb_ulpi_fs_serial
 
     // usb_tx_oe_i directly as well, as tx_active lags it by the synchroniser.
     assign echo_blank = usb_tx_oe_i || echo_q;
+    assign echo_busy  = echo_q;
     assign rx_idle    = idle_q;
+  end else begin : gen_no_droptxecho
+    assign echo_blank = 1'b0;
+    assign echo_busy  = 1'b0;
+    assign rx_idle    = 2'b00;
+  end : gen_no_droptxecho
 
-    // The device's speed, from the line between transmits and their echoes (see the top). Before
-    // the first disconnect after reset the detection is armed, as nothing is known yet.
+  // Host: the device's speed (see the top), from the line between transmits and their echoes.
+  // Without DropTxEcho the first cycles of an echo can be looked at too, which is harmless: an
+  // echoed end of packet is far shorter than SpeedSe0Cycles, and the idle after it is the line's.
+  // Before the first disconnect after reset the detection is armed, as nothing is known yet.
+  if (Host) begin : gen_speed
     logic                 spd_look, spd_armed_d, spd_armed_q, spd_ls_d, spd_ls_q;
     logic [1:0]           spd_line_q;
     logic [SPD_CNT_W-1:0] spd_cnt_d, spd_cnt_q;
 
-    assign spd_look = serial_live_q && !tx_active && !echo_q;
+    assign spd_look = serial_live_q && !tx_active && !echo_busy;
 
     always_comb begin
       spd_armed_d = spd_armed_q;
       spd_ls_d    = spd_ls_q;
       spd_cnt_d   = spd_cnt_q;
-      if (!spd_look || {rx_dp_sync, rx_dm_sync} != spd_line_q) begin
+      if (!spd_look || ({rx_dp_sync, rx_dm_sync} != spd_line_q)) begin
         spd_cnt_d = '0;
       end else if (spd_cnt_q != SPD_CNT_W'(SpeedIdleCycles + SpeedSe0Cycles)) begin
         spd_cnt_d = spd_cnt_q + 1'b1;
       end
-      if (spd_look && {rx_dp_sync, rx_dm_sync} == spd_line_q) begin
-        if (rx_se0 && spd_cnt_q == SPD_CNT_W'(SpeedSe0Cycles)) begin
+      if (spd_look && ({rx_dp_sync, rx_dm_sync} == spd_line_q)) begin
+        if (rx_se0 && (spd_cnt_q == SPD_CNT_W'(SpeedSe0Cycles))) begin
           spd_armed_d = 1'b1;
-        end else if (!rx_se0 && spd_armed_q && spd_cnt_q == SPD_CNT_W'(SpeedIdleCycles)) begin
+        end else if (!rx_se0 && spd_armed_q && (spd_cnt_q == SPD_CNT_W'(SpeedIdleCycles))) begin
           // 01 ({D+, D-}): low-speed idle; 10: full-speed idle; 11 (SE1) isn't an idle state.
           if (spd_line_q != 2'b11) begin
             spd_ls_d    = !rx_dp_sync;
@@ -828,11 +840,12 @@ module usb_ulpi_fs_serial
     end
 
     assign ls_req = spd_ls_q;
-  end else begin : gen_no_echo
-    assign echo_blank = 1'b0;
-    assign rx_idle    = 2'b00;
-    assign ls_req     = 1'b0;
-  end
+  end else begin : gen_no_speed
+    // The receivers may be unused too (without DropTxEcho).
+    logic unused_speed_in;
+    assign unused_speed_in = ^{rx_dp_sync, rx_dm_sync, rx_se0, echo_busy};
+    assign ls_req          = 1'b0;
+  end : gen_no_speed
 
   // Host, while the transceiver changes: the idle line of a device of the new speed (ls_req,
   // which holds until the next device's speed is decided). The differential receiver
@@ -840,9 +853,9 @@ module usb_ulpi_fs_serial
   logic [1:0] hold_line;
   assign hold_line = ls_req ? 2'b01 : 2'b10;
 
-  // usbdev (or the host controller) sees the PHY's receivers in serial mode, SE0 otherwise. For
-  // a host, the line before the transmit while its echo is blanked (RX_RCV follows D+ then), and
-  // the device's idle line while the transceiver changes.
+  // usbdev (or the host controller) sees the PHY's receivers in serial mode, SE0 otherwise; with
+  // DropTxEcho, the line before the transmit while its echo is blanked (RX_RCV follows D+ then);
+  // for a host, the device's idle line while the transceiver changes.
   assign usb_rx_dp_o      = hold_q ? hold_line[1] :
                             serial_live_q && (echo_blank ? rx_idle[1] : ulpi_data_i[SERIAL_RX_DP]);
   assign usb_rx_dn_o      = hold_q ? hold_line[0] :
@@ -880,17 +893,20 @@ module usb_ulpi_fs_serial
   assign debug_o = {alive_cnt_q[AliveBit], ready_q, sess_q, pullup_q, serial_drive_q, state_code};
 
   // The link never drives the bus while DIR is high outside serial mode.
-  `ASSERT(NoDriveWhileDir_A, ulpi_dir_i && !serial_drive_q |-> ulpi_data_oe_o == 8'h00,
+  `ASSERT(NoDriveWhileDir_A, ulpi_dir_i && !serial_drive_q |-> (ulpi_data_oe_o == 8'h00),
           ulpi_clk_i, !rst_ulpi_n)
   `ASSERT_KNOWN(StpKnown_A, ulpi_stp_o, ulpi_clk_i, !rst_ulpi_n)
   `ASSERT_KNOWN(DataOeKnown_A, ulpi_data_oe_o, ulpi_clk_i, !rst_ulpi_n)
   `ASSERT_KNOWN(SenseKnown_A, usb_sense_o, ulpi_clk_i, !rst_ulpi_n)
   `ASSERT_KNOWN(VbusFaultKnown_A, usb_vbus_fault_o, ulpi_clk_i, !rst_ulpi_n)
+  `ASSERT_KNOWN(RxKnown_A, {usb_rx_dp_o, usb_rx_dn_o, usb_rx_d_o}, ulpi_clk_i, !rst_ulpi_n)
+  `ASSERT_KNOWN(RstKnown_A, ulpi_rst_no, clk_ref_i, !rst_ref_ni)
   // A host leaves serial mode only to change the port power or the transceiver (or by a PHY
   // reset).
-  `ASSERT(HostExitOnlyForPowerOrSpeed_A, Host && state_q == StSerial && state_d == StExit |->
-          pullup_req != pullup_q || ls_req != ls_q, ulpi_clk_i, !rst_ulpi_n)
+  `ASSERT(HostExitOnlyForPowerOrSpeed_A,
+          Host && (state_q == StSerial) && (state_d == StExit) |->
+          (pullup_req != pullup_q) || (ls_req != ls_q), ulpi_clk_i, !rst_ulpi_n)
   // The device role never writes the host's FUNC_CTRL values.
-  `ASSERT(DeviceNoSpeed_A, !Host |-> state_q != StWrFunc && !hold_q, ulpi_clk_i, !rst_ulpi_n)
+  `ASSERT(DeviceNoSpeed_A, !Host |-> (state_q != StWrFunc) && !hold_q, ulpi_clk_i, !rst_ulpi_n)
 
 endmodule : usb_ulpi_fs_serial

@@ -13,19 +13,21 @@
 // transmit), a VBUS fault (INT with the port powered, also as a short pulse) reported without
 // leaving serial mode and cleared by switching the power off, INT after the power is off not
 // taken as a fault, and the PHY reset by the watchdog with the port power restored after it.
-// The host role runs with the PHY's receivers RxDelay cycles late, and checks that the
-// controller doesn't see the echo of its own transmit but does see a reply straight after it,
-// and that an echo with no end of packet is released after EchoMaxCycles.
-// It then follows the device's speed: the host's own long K is ignored, a low-speed device
-// switches XcvrSelect to LS (the
-// controller seeing its idle J throughout), its resume K doesn't switch back, its echo is
-// blanked as low-speed idle, a full-speed device after a disconnect switches back, the same
-// speed again changes nothing, and a low-speed device is found again after a PHY reset.
+// The host role runs with DropTxEcho and the PHY's receivers RxDelay cycles late, and checks
+// that the controller doesn't see the echo of its own transmit but does see a reply straight
+// after it, and that an echo with no end of packet is released after EchoMaxCycles. It then
+// follows the device's speed: the host's own long K is ignored, a low-speed device switches
+// XcvrSelect to LS (the controller seeing its idle J throughout), its resume K doesn't switch
+// back, its echo is blanked as low-speed idle, a full-speed device after a disconnect switches
+// back, the same speed again changes nothing, and a low-speed device is found again after a PHY
+// reset.
 
 `timescale 1ns / 1ps
 
 module usb_ulpi_fs_serial_tb #(
-  parameter bit Host = 1'b0
+  parameter bit Host       = 1'b0,
+  // The host role's checks of the echo blanking need it
+  parameter bit DropTxEcho = Host
 );
   import usb_ulpi_pkg::*;
 
@@ -35,7 +37,7 @@ module usb_ulpi_fs_serial_tb #(
                                               "usb_ulpi_fs_serial_tb";
   // The receivers' lag (pads and PHY) in the host role; the device role keeps none.
   localparam int unsigned RxDelay    = Host ? 3 : 0;
-  // Host: the longest wait for an echo's end of packet (the bridge's default)
+  // DropTxEcho: the longest wait for an echo's end of packet (the bridge's default)
   localparam int unsigned EchoMaxCycles = 40;
   // Host: the speed detection's times, shortened
   localparam int unsigned SpeedSe0Cycles  = 30;
@@ -95,6 +97,7 @@ module usb_ulpi_fs_serial_tb #(
 
   usb_ulpi_fs_serial #(
     .Host             (Host),
+    .DropTxEcho       (DropTxEcho),
     .ResetRefCycles   (4),
     .TimeoutRefCycles (200),
     .DirTimeoutCycles (64),
@@ -187,7 +190,7 @@ module usb_ulpi_fs_serial_tb #(
     if ({rx_dp, rx_dn, rx_d} != 3'b000 &&
         !(phy_serial && {rx_dp, rx_dn, rx_d} ==
           {phy_data[SERIAL_RX_DP], phy_data[SERIAL_RX_DM], phy_data[SERIAL_RX_RCV]}) &&
-        !(Host && u_dut.echo_blank &&
+        !(DropTxEcho && u_dut.echo_blank &&
           {rx_dp, rx_dn, rx_d} == {u_dut.rx_idle[1], u_dut.rx_idle[0], u_dut.rx_idle[1]}) &&
         !(Host && u_dut.hold_q &&
           {rx_dp, rx_dn, rx_d} == {u_dut.hold_line[1], u_dut.hold_line[0], u_dut.hold_line[1]}))

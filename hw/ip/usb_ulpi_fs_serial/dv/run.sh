@@ -4,16 +4,16 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Build and run the usb_ulpi_fs_serial test with Verilator (--binary --timing).
-#   hw/top_wren/dv/ulpi/run.sh [build-dir]
-# It runs the test twice: in the device role and in the host role (Host=1).
-# Needs the Pavona checkout at ../pavona (as for the rest of Wren), its Python venv, and the
+#   hw/ip/usb_ulpi_fs_serial/dv/run.sh [build-dir]
+# It runs the test twice: in the device role and in the host role (Host=1, DropTxEcho=1).
+# Needs a Pavona checkout next to this repository (../pavona), its Python venv, and the
 # Verilator that Pavona's Bazel build makes (bazel build @pavona_pavona//hw:verilator_real
 # or any Verilator simulation, once).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-wren=$(cd "$here/../../../.." && pwd)
-pavona=$(cd "$wren/../pavona" && pwd)
-build=${1:-$wren/build/ulpi-tb}
+repo=$(cd "$here/../../../.." && pwd)
+pavona=$(cd "$repo/../pavona" && pwd)
+build=${1:-$repo/build/ulpi-tb}
 # PAVONA_OUTPUT_BASE skips asking Bazel (which waits while another Bazel command runs).
 ob=${PAVONA_OUTPUT_BASE:-$(cd "$pavona" && ./bazelisk.sh info output_base 2>/dev/null)}
 vdir=third_party/verilator/copy_build_verilator/build_verilator
@@ -26,7 +26,7 @@ export PATH=$V/bin:$PATH VERILATOR_ROOT=$V/share/verilator
 source "$pavona/.venv/bin/activate"
 rm -rf "$build"
 mkdir -p "$build"
-(cd "$pavona" && fusesoc --cores-root hw --cores-root "$wren/hw" run --build-root "$build/fusesoc" \
+(cd "$pavona" && fusesoc --cores-root hw --cores-root "$repo/hw" run --build-root "$build/fusesoc" \
   --setup --target=sim lowrisc:dv:usb_ulpi_fs_serial_tb) > "$build/setup.log" 2>&1
 vc=$(ls "$build"/fusesoc/*/sim-verilator/*.vc)
 cd "$(dirname "$vc")"

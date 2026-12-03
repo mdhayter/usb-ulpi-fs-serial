@@ -51,7 +51,7 @@ package usb_ulpi_pkg;
   parameter int unsigned IFC_CTRL_FSLSSERIALMODE_6PIN = 0;
   parameter int unsigned IFC_CTRL_FSLSSERIALMODE_3PIN = 1;
   parameter int unsigned IFC_CTRL_CARKITMODE          = 2;
-  parameter int unsigned IFC_CTRL_CLOCKSUSPENDM       = 3; // keep the clock on in serial mode
+  parameter int unsigned IFC_CTRL_CLOCKSUSPENDM       = 3;  // keep the clock on in serial mode
   parameter int unsigned IFC_CTRL_AUTORESUME          = 4;
 
   // OTG_CTRL
