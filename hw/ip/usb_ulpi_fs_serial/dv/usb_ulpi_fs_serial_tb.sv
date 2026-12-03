@@ -16,6 +16,11 @@
 // The host role runs with the PHY's receivers RxDelay cycles late, and checks that the
 // controller doesn't see the echo of its own transmit but does see a reply straight after it,
 // and that an echo with no end of packet is released after EchoMaxCycles.
+// It then follows the device's speed: the host's own long K is ignored, a low-speed device
+// switches XcvrSelect to LS (the
+// controller seeing its idle J throughout), its resume K doesn't switch back, its echo is
+// blanked as low-speed idle, a full-speed device after a disconnect switches back, the same
+// speed again changes nothing, and a low-speed device is found again after a PHY reset.
 
 `timescale 1ns / 1ps
 
@@ -32,6 +37,9 @@ module usb_ulpi_fs_serial_tb #(
   localparam int unsigned RxDelay    = Host ? 3 : 0;
   // Host: the longest wait for an echo's end of packet (the bridge's default)
   localparam int unsigned EchoMaxCycles = 40;
+  // Host: the speed detection's times, shortened
+  localparam int unsigned SpeedSe0Cycles  = 30;
+  localparam int unsigned SpeedIdleCycles = 120;
 
   logic clk_ref = 1'b0, rst_ref_n = 1'b0, en = 1'b0;
   always #(RefPeriod / 2) clk_ref = !clk_ref;
@@ -48,7 +56,9 @@ module usb_ulpi_fs_serial_tb #(
 
   // PHY controls
   logic sess_valid = 1'b0, host_en = 1'b0, host_dp = 1'b0, host_dm = 1'b0, dev_attach = 1'b0;
-  logic echo_watch = 1'b0;
+  logic dev_ls_attach = 1'b0, xcvr_ls;
+  logic echo_watch = 1'b0, ls_watch = 1'b0;
+  logic [1:0] echo_idle = 2'b10;   // the idle J the controller sees during an echo
   logic suppress_rxcmd = 1'b0, no_clock = 1'b0, clock_stop = 1'b0, force_int = 1'b0;
   logic line_dp, line_dm, phy_serial, cpen;
   // Host role: VBUS follows CPEN, unless shorted (an overload) or held up (decaying after the
@@ -90,7 +100,9 @@ module usb_ulpi_fs_serial_tb #(
     .DirTimeoutCycles (64),
     .PollCycles       (PollCycles),
     .AliveBit         (4),
-    .EchoMaxCycles    (EchoMaxCycles)
+    .EchoMaxCycles    (EchoMaxCycles),
+    .SpeedSe0Cycles   (SpeedSe0Cycles),
+    .SpeedIdleCycles  (SpeedIdleCycles)
   ) u_dut (
     .clk_ref_i          (clk_ref),
     .rst_ref_ni         (rst_ref_n),
@@ -136,6 +148,7 @@ module usb_ulpi_fs_serial_tb #(
     .host_dp_i        (host_dp),
     .host_dm_i        (host_dm),
     .dev_attach_i     (dev_attach),
+    .dev_ls_attach_i  (dev_ls_attach),
     .suppress_rxcmd_i (suppress_rxcmd),
     .no_clock_i       (no_clock),
     .clock_stop_i     (clock_stop),
@@ -145,6 +158,7 @@ module usb_ulpi_fs_serial_tb #(
     .line_dm_o        (line_dm),
     .serial_o         (phy_serial),
     .cpen_o           (cpen),
+    .xcvr_ls_o        (xcvr_ls),
     .aborts_o         (phy_aborts),
     .rx_aborts_o      (phy_rx_aborts),
     .rxcmds_o         (phy_rxcmds),
@@ -174,15 +188,23 @@ module usb_ulpi_fs_serial_tb #(
         !(phy_serial && {rx_dp, rx_dn, rx_d} ==
           {phy_data[SERIAL_RX_DP], phy_data[SERIAL_RX_DM], phy_data[SERIAL_RX_RCV]}) &&
         !(Host && u_dut.echo_blank &&
-          {rx_dp, rx_dn, rx_d} == {u_dut.rx_idle[1], u_dut.rx_idle[0], u_dut.rx_idle[1]})) begin
+          {rx_dp, rx_dn, rx_d} == {u_dut.rx_idle[1], u_dut.rx_idle[0], u_dut.rx_idle[1]}) &&
+        !(Host && u_dut.hold_q &&
+          {rx_dp, rx_dn, rx_d} == {u_dut.hold_line[1], u_dut.hold_line[0], u_dut.hold_line[1]}))
+    begin
       $display("%t ERROR: usbdev sees %b%b%b, neither SE0 nor the receivers (%b%b, serial %b)",
                $time, rx_dp, rx_dn, rx_d, phy_data[SERIAL_RX_DP], phy_data[SERIAL_RX_DM],
                phy_serial);
       errors++;
     end
-    if (echo_watch && !(rx_dp && !rx_dn)) begin
+    if (echo_watch && {rx_dp, rx_dn} != echo_idle) begin
       $display("%t ERROR: host: the controller sees %b%b during its echo, not idle J", $time,
                rx_dp, rx_dn);
+      errors++;
+    end
+    if (ls_watch && {rx_dp, rx_dn, rx_d} != 3'b010) begin
+      $display("%t ERROR: host: the controller sees %b%b%b, not low-speed idle J", $time,
+               rx_dp, rx_dn, rx_d);
       errors++;
     end
   end
@@ -430,7 +452,7 @@ module usb_ulpi_fs_serial_tb #(
     check(u_phy.regs_q[USB_INT_EN_RISE] == 8'h00, "host: USB_INT_EN_RISE none");
     check(u_phy.regs_q[USB_INT_EN_FALL] == 8'h04, "host: USB_INT_EN_FALL SessValid");
     check(u_phy.regs_q[IFC_CTRL] == 8'h09, "host: IFC_CTRL 6-pin serial");
-    check(u_phy.regs_q[FUNC_CTRL] == 8'h41, "host: FUNC_CTRL no pull-up");
+    check(u_phy.regs_q[FUNC_CTRL] == 8'h45, "host: FUNC_CTRL FS, TermSelect (no pull-up)");
     check(!cpen && !vbus_fault, "host: CPEN low, no fault");
     cycles(5);
     check({rx_dp, rx_dn} == 2'b00, "host: nothing attached: SE0");
@@ -439,7 +461,7 @@ module usb_ulpi_fs_serial_tb #(
     entries    = phy_entries;
     pullup_req = 1'b1;
     cycles(100);
-    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h41,
+    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h45,
           "host: the pull-up request is ignored");
     pullup_req = 1'b0;
 
@@ -592,8 +614,10 @@ module usb_ulpi_fs_serial_tb #(
     cycles(50);
     check(!vbus_fault, "host: no fault after powering on again");
 
+    host_speed_test();
+
     // The PHY's clock stops: the watchdog resets the PHY, and the link sets it up with the port
-    // power on again.
+    // power on again. The low-speed device left attached is found again.
     r          = resets;
     clock_stop = 1'b1;
     wait (!ulpi_rst_n);
@@ -604,6 +628,115 @@ module usb_ulpi_fs_serial_tb #(
     check(resets == r + 1, "host: one PHY reset for the stopped clock");
     cycles(50);
     check(!vbus_fault && cpen, "host: no fault, CPEN high after the PHY reset");
+    wait_reg(FUNC_CTRL, 8'h46, SpeedIdleCycles + 400, "host: LS again after the PHY reset");
+    wait_code(CodeSerial, 200, "host: serial after LS again");
+    dev_ls_attach = 1'b0;
+  endtask
+
+  // Host: following the device's speed (port power on, nothing attached on entry). Leaves a
+  // low-speed device attached.
+  task automatic host_speed_test();
+    int entries;
+
+    // With nothing attached, the host's own long K (as in resume signalling; D- high, like
+    // low-speed idle) is not a device: the line is only looked at between transmits.
+    cycles(SpeedSe0Cycles + 10);
+    entries          = phy_entries;
+    use_d_se0        = 1'b0;
+    {usb_dp, usb_dn} = 2'b01;
+    tx_oe            = 1'b1;
+    cycles(2 * SpeedIdleCycles);
+    {usb_dp, usb_dn} = 2'b00;
+    cycles(2);
+    tx_oe            = 1'b0;
+    cycles(SpeedIdleCycles);
+    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h45,
+          "host: the host's own K is not a low-speed device");
+
+    // A low-speed device attaches: after SE0 (no device) and then its idle J (D- high) for
+    // SpeedIdleCycles, the bridge leaves serial mode, writes XcvrSelect LS and comes back. The
+    // controller sees the device's idle J throughout, never the SE0 of a disconnect.
+    cycles(SpeedSe0Cycles + 10);
+    entries       = phy_entries;
+    dev_ls_attach = 1'b1;
+    cycles(RxDelay + 4);
+    ls_watch = 1'b1;
+    cycles(SpeedIdleCycles - 20);
+    check(u_phy.regs_q[FUNC_CTRL] == 8'h45, "host: no speed change before SpeedIdleCycles");
+    wait_reg(FUNC_CTRL, 8'h46, 400, "host: FUNC_CTRL XcvrSelect LS for a low-speed device");
+    wait_code(CodeSerial, 200, "host: serial again after the switch to LS");
+    check(phy_entries == entries + 1 && xcvr_ls, "host: one exit to switch to LS");
+    cycles(20);
+    ls_watch = 1'b0;
+
+    // Its resume K (D+ high) for longer than SpeedIdleCycles looks like full-speed idle: no
+    // change, since there was no disconnect.
+    entries            = phy_entries;
+    {host_dp, host_dm} = 2'b10;
+    host_en            = 1'b1;
+    cycles(2 * SpeedIdleCycles);
+    host_en            = 1'b0;
+    cycles(SpeedIdleCycles);
+    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h46,
+          "host: a low-speed device's resume K changes nothing");
+
+    // A transmit to it: the controller sees low-speed idle J during the echo.
+    tx_oe = 1'b1;
+    for (int i = 0; i < 12; i++) begin
+      if (i < 9) begin
+        {usb_dp, usb_dn} = (i % 2 == 0) ? 2'b10 : 2'b01;
+      end else begin
+        {usb_dp, usb_dn} = (i == 11) ? 2'b01 : 2'b00;
+      end
+      if (i == 11) cycles(1);
+      else #83ns;
+    end
+    tx_oe      = 1'b0;
+    echo_idle  = 2'b01;
+    echo_watch = 1'b1;
+    cycles(RxDelay + 2);
+    for (int n = 0; n < 8 && u_dut.echo_blank; n++) cycles(1);
+    check(!u_dut.echo_blank, "host: LS echo blanking released after the echoed end of packet");
+    echo_watch = 1'b0;
+    echo_idle  = 2'b10;
+    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h46,
+          "host: a transmit to a low-speed device changes nothing");
+
+    // Disconnect, then a full-speed device: back to FS, the controller seeing its idle J during
+    // the change.
+    dev_ls_attach = 1'b0;
+    cycles(SpeedSe0Cycles + 10);
+    entries    = phy_entries;
+    dev_attach = 1'b1;
+    wait_reg(FUNC_CTRL, 8'h45, SpeedIdleCycles + 400, "host: FUNC_CTRL back to FS");
+    check(!u_dut.hold_q || {rx_dp, rx_dn} == 2'b10, "host: FS idle J while switching back");
+    wait_code(CodeSerial, 200, "host: serial again after the switch to FS");
+    check(phy_entries == entries + 1 && !xcvr_ls, "host: one exit to switch to FS");
+
+    // Disconnect and the same speed again: nothing to change.
+    dev_attach = 1'b0;
+    cycles(SpeedSe0Cycles + 10);
+    entries    = phy_entries;
+    dev_attach = 1'b1;
+    cycles(SpeedIdleCycles + 200);
+    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h45,
+          "host: a full-speed device again changes nothing");
+
+    // A short SE0 (a device's end of packet) is not a disconnect: a low-speed J after it
+    // doesn't switch. Then a real disconnect and the low-speed device, left attached.
+    dev_attach = 1'b0;
+    {host_dp, host_dm} = 2'b00;
+    host_en            = 1'b1;
+    cycles(SpeedSe0Cycles - 10);
+    {host_dp, host_dm} = 2'b01;
+    cycles(SpeedIdleCycles + 50);
+    host_en            = 1'b0;
+    check(phy_entries == entries && u_phy.regs_q[FUNC_CTRL] == 8'h45,
+          "host: a short SE0 is not a disconnect");
+    cycles(SpeedSe0Cycles + 10);
+    dev_ls_attach = 1'b1;
+    wait_reg(FUNC_CTRL, 8'h46, SpeedIdleCycles + 400, "host: LS again");
+    wait_code(CodeSerial, 200, "host: serial after LS again");
   endtask
 
   // Overall timeout

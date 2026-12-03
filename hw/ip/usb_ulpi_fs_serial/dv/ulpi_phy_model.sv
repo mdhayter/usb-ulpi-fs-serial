@@ -19,8 +19,11 @@
 // - 6-pin FS/LS serial mode (TUSB1210 Table 7-3), entered by writing IFC_CTRL bit 0 and left on
 //   STP with the clock running (ULPI Figures 52 and 54); INT on an enabled event in serial mode.
 // - A simple USB line: the link's transmitter, the other end driving the line (a host, or for
-//   a link in the host role a device, idle J from its pull-up), and the D+ pull-up set by
-//   TermSelect. The line is SE0 when nothing drives it or pulls it up (the host's pulldowns).
+//   a link in the host role a device, idle J from its pull-up on D+ for full speed or D- for
+//   low speed), and the PHY's own pull-up as ULPI Table 41 sets it: TermSelect with the
+//   pulldowns off, on D+ (XcvrSelect FS) or D- (LS). The line is SE0 when nothing drives it or
+//   pulls it up (the host's pulldowns). XcvrSelect is shown on xcvr_ls_o; edge rates aren't
+//   modelled.
 // - CPEN, high with OTG_CTRL DrvVbus and DrvVbusExternal both set (TUSB1210 7.5.11).
 // Not modelled: USB packets in synchronous mode (the PHY's receiver passing host packets to the
 // link), the FUNC_CTRL Reset bit, low power mode, extended registers, ID and carkit. VBUS has a
@@ -54,6 +57,7 @@ module ulpi_phy_model
   input  logic       host_dp_i,
   input  logic       host_dm_i,
   input  logic       dev_attach_i,     // a full-speed device's pull-up: the idle line is J
+  input  logic       dev_ls_attach_i,  // a low-speed device's pull-up, on D-
   input  logic       suppress_rxcmd_i, // drop all RX CMDs (to test polling)
   input  logic       no_clock_i,       // the PLL never locks: no clock after RESETB
   input  logic       clock_stop_i,     // the clock stops (while high)
@@ -64,6 +68,7 @@ module ulpi_phy_model
   output logic       line_dm_o,
   output logic       serial_o,
   output logic       cpen_o,           // the external VBUS supply's enable
+  output logic       xcvr_ls_o,        // FUNC_CTRL XcvrSelect is LS
   output int         aborts_o,         // TX CMDs aborted as the test asked
   output int         rx_aborts_o,      // TX CMDs aborted by a real RX CMD
   output int         rxcmds_o,         // RX CMDs sent
@@ -116,15 +121,20 @@ module ulpi_phy_model
   logic       err_not_idle, err_no_stp, err_line;
 
   // The line, and the serial-mode outputs (asynchronous, as in the PHY).
-  logic pullup_on, tx_en, tx_dat, tx_se0;
+  logic pullup_on, pullup_dp, pullup_dm, tx_en, tx_dat, tx_se0;
   logic [1:0] linestate;
-  assign pullup_on = regs_q[FUNC_CTRL][FUNC_CTRL_TERMSELECT];
+  assign xcvr_ls_o = regs_q[FUNC_CTRL][FUNC_CTRL_XCVRSELECT +: 2] == XCVRSELECT_LS;
+  assign pullup_on = regs_q[FUNC_CTRL][FUNC_CTRL_TERMSELECT] &&
+                     !regs_q[OTG_CTRL][OTG_CTRL_DPPULLDOWN];
+  assign pullup_dp = pullup_on && !xcvr_ls_o;
+  assign pullup_dm = pullup_on && xcvr_ls_o;
   assign tx_en     = serial_q && data_i[0];
   assign tx_dat    = data_i[1];
   assign tx_se0    = data_i[2];
   assign line_dp_o = tx_en ? (!tx_se0 && tx_dat)  :
-                     (host_en_i ? host_dp_i : (pullup_on || dev_attach_i));
-  assign line_dm_o = tx_en ? (!tx_se0 && !tx_dat) : (host_en_i ? host_dm_i : 1'b0);
+                     (host_en_i ? host_dp_i : (pullup_dp || dev_attach_i));
+  assign line_dm_o = tx_en ? (!tx_se0 && !tx_dat) :
+                     (host_en_i ? host_dm_i : (pullup_dm || dev_ls_attach_i));
   assign linestate = {line_dm_o, line_dp_o};
 
   // The receivers see the line, the link's transmit included, RxDelay clock periods late (the

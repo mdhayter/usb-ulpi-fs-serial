@@ -25,6 +25,16 @@
 // only for SessValid falling, and is not a reason to leave serial mode: with VBUS on, it means
 // VBUS was lost (an overload), shown on usb_vbus_fault_o until the port power is switched off.
 //
+// A host also follows the speed of the device on its port. The TUSB1210 doesn't change
+// transceiver itself, so a low-speed device would otherwise get full-speed edges. Once the line
+// has been SE0 (no device) for SpeedSe0Cycles, the next idle state held for SpeedIdleCycles
+// gives the speed: J with D- high is a low-speed device, with D+ high a full-speed one (or a
+// hub, whose low-speed traffic stays on the full-speed transceiver with PRE). A change leaves
+// serial mode to write FUNC_CTRL XcvrSelect, with the host controller shown the device's idle
+// line meanwhile, not SE0, so it doesn't see a disconnect. Only a disconnect re-arms the
+// detection, so a low-speed device's resume K, which looks like full-speed idle, is not taken
+// for a new device.
+//
 // RESETB and a watchdog run on a free-running reference clock, since the PHY's clock only starts
 // after reset: if the link isn't set up within TimeoutRefCycles, or the PHY's clock stops for
 // that long once it is, the PHY is reset again, as often as it takes.
@@ -56,7 +66,13 @@ module usb_ulpi_fs_serial
   // activity but no end of packet, in ulpi_clk_i cycles (40: 8 full-speed bit times). Only a
   // guard against staying blanked: with no end of packet on the line the device has no packet
   // to answer, so no reply is hidden and the value hardly matters.
-  parameter int unsigned EchoMaxCycles    = 40
+  parameter int unsigned EchoMaxCycles    = 40,
+  // Host: SE0 for this long, outside a transmit, is a disconnect, in ulpi_clk_i cycles (150:
+  // 2.5 us, USB 2.0 TDDIS)
+  parameter int unsigned SpeedSe0Cycles   = 150,
+  // Host: after a disconnect, an idle J held for this long gives the new device's speed, in
+  // ulpi_clk_i cycles (6000: 100 us; more than a low-speed packet's longest K, 7 bit times)
+  parameter int unsigned SpeedIdleCycles  = 6000
 ) (
   // Free-running reference clock, for RESETB and the watchdog
   input  logic       clk_ref_i,
@@ -100,6 +116,14 @@ module usb_ulpi_fs_serial
       8'(1 << FUNC_CTRL_SUSPENDM) | (8'(XCVRSELECT_FS) << FUNC_CTRL_XCVRSELECT);
   localparam logic [7:0] FUNC_CTRL_PULLUP_ON  =
       FUNC_CTRL_PULLUP_OFF | 8'(1 << FUNC_CTRL_TERMSELECT);
+  // FUNC_CTRL, host: SuspendM, OpMode normal, TermSelect (no 45 ohm terminations; with the
+  // pulldowns, no pull-up: ULPI Table 41, Host Full Speed and Host Low Speed), XcvrSelect FS or LS
+  localparam logic [7:0] FUNC_CTRL_HOST_FS    =
+      8'(1 << FUNC_CTRL_SUSPENDM) | 8'(1 << FUNC_CTRL_TERMSELECT) |
+      (8'(XCVRSELECT_FS) << FUNC_CTRL_XCVRSELECT);
+  localparam logic [7:0] FUNC_CTRL_HOST_LS    =
+      8'(1 << FUNC_CTRL_SUSPENDM) | 8'(1 << FUNC_CTRL_TERMSELECT) |
+      (8'(XCVRSELECT_LS) << FUNC_CTRL_XCVRSELECT);
   // OTG_CTRL: D+/D- pulldowns off, no VBUS drive, charge or discharge, no ID sampling
   localparam logic [7:0] OTG_CTRL_DEVICE      = 8'h00;
   // OTG_CTRL, host: D+/D- pulldowns; with port power, the external VBUS supply on (CPEN)
@@ -128,6 +152,7 @@ module usb_ulpi_fs_serial
   localparam int unsigned DIR_CNT_W  = $clog2(DirTimeoutCycles + SETTLE_CYCLES + 1);
   localparam int unsigned POLL_CNT_W = $clog2(PollCycles + 1);
   localparam int unsigned ECHO_CNT_W = $clog2(EchoMaxCycles + 1);
+  localparam int unsigned SPD_CNT_W  = $clog2(SpeedIdleCycles + SpeedSe0Cycles + 1);
 
   ///////////////////////////////////////////
   // Reference clock: RESETB and watchdog //
@@ -329,6 +354,7 @@ module usb_ulpi_fs_serial
     StRdLatch,   // read (and so clear) the interrupt latch
     StSync,      // synchronous mode: pull-up changes, VBUS from RX CMDs, polling
     StWrCtl,     // CTL_REG: the D+ pull-up (device) or the port power (host)
+    StWrFunc,    // host: FUNC_CTRL, the transceiver for the device's speed
     StWrIfcSer,  // enter serial mode
     StEnter,     // wait for DIR to rise
     StSerial,    // serial mode
@@ -348,6 +374,11 @@ module usb_ulpi_fs_serial
   logic                  int_armed_d, int_armed_q;
   logic                  ready_d, ready_q;
   logic                  fault_d, fault_q;           // host: VBUS lost with power on
+  logic                  ls_req;                     // host: the device is low speed
+  logic                  func_ok_d, func_ok_q;       // host: FUNC_CTRL written since reset
+  logic                  ls_d, ls_q;                 // host: XcvrSelect LS as written
+  logic                  ls_val_d, ls_val_q;         // host: XcvrSelect LS being written
+  logic                  hold_d, hold_q;             // host: show the idle line, not SE0
   logic [DIR_CNT_W-1:0]  dir_cnt_d, dir_cnt_q;
   logic [POLL_CNT_W-1:0] poll_cnt_d, poll_cnt_q;
   logic                  rxcmd_valid;
@@ -370,6 +401,10 @@ module usb_ulpi_fs_serial
     int_armed_d    = int_armed_q;
     ready_d        = ready_q;
     fault_d        = fault_q;
+    func_ok_d      = func_ok_q;
+    ls_d           = ls_q;
+    ls_val_d       = ls_val_q;
+    hold_d         = hold_q;
     dir_cnt_d      = '0;
     poll_cnt_d     = poll_cnt_q;
     acc_req        = 1'b0;
@@ -443,7 +478,12 @@ module usb_ulpi_fs_serial
       StSync: begin
         if (pullup_req != pullup_q) begin
           ctl_val_d = pullup_req;
+          // Host: a power change while the speed changes; the power wins, so show SE0.
+          hold_d    = 1'b0;
           state_d   = StWrCtl;
+        end else if (Host && (!func_ok_q || ls_req != ls_q)) begin
+          ls_val_d = ls_req;
+          state_d  = StWrFunc;
         end else if (Host || sess_q) begin
           // A device waits for VBUS; a host goes to serial mode, where connects show.
           state_d = StWrIfcSer;
@@ -470,6 +510,16 @@ module usb_ulpi_fs_serial
           state_d  = StSync;
         end
       end
+      StWrFunc: begin
+        acc_req   = 1'b1;
+        acc_addr  = FUNC_CTRL;
+        acc_wdata = ls_val_q ? FUNC_CTRL_HOST_LS : FUNC_CTRL_HOST_FS;
+        if (acc_done) begin
+          func_ok_d = 1'b1;
+          ls_d      = ls_val_q;
+          state_d   = StSync;
+        end
+      end
       StWrIfcSer: begin
         if (!Host && !sess_q && acc_state_q == AccIdle) begin
           // VBUS went away (by RX CMD) before the write started.
@@ -488,6 +538,7 @@ module usb_ulpi_fs_serial
           drive_en_d     = 1'b0;
           serial_drive_d = 1'b1;
           serial_live_d  = 1'b1;
+          hold_d         = 1'b0;
           state_d        = StSerial;
         end else if (dir_cnt_q == DIR_CNT_W'(DirTimeoutCycles - 1)) begin
           state_d = StError;
@@ -514,13 +565,16 @@ module usb_ulpi_fs_serial
         end
         // Leave only between transmissions.
         if (dir_cnt_q == DIR_CNT_W'(SETTLE_CYCLES) && !tx_active &&
-            ((!Host && int_level && int_armed_q) || (pullup_req != pullup_q))) begin
+            ((!Host && int_level && int_armed_q) || (pullup_req != pullup_q) ||
+             (Host && ls_req != ls_q))) begin
           // Only an exit for INT disarms it (StRdLatch re-arms it unless the INT was spurious);
           // after a pull-up change INT stays armed, so a VBUS loss straight after re-entry
           // isn't missed.
           exit_int_d    = !Host && int_level && int_armed_q;
           int_armed_d   = int_armed_q && !exit_int_d;
           serial_live_d = 1'b0;
+          // Host: a speed change alone keeps the device's idle line in front of the controller.
+          hold_d        = Host && (pullup_req == pullup_q);
           stp_d         = 1'b1;
           state_d       = StExit;
         end
@@ -549,6 +603,7 @@ module usb_ulpi_fs_serial
         sess_d         = 1'b0;
         ready_d        = 1'b0;
         fault_d        = 1'b0;
+        hold_d         = 1'b0;
       end
       default: state_d = StError;
     endcase
@@ -575,6 +630,10 @@ module usb_ulpi_fs_serial
       int_armed_q    <= 1'b0;
       ready_q        <= 1'b0;
       fault_q        <= 1'b0;
+      func_ok_q      <= 1'b0;
+      ls_q           <= 1'b0;
+      ls_val_q       <= 1'b0;
+      hold_q         <= 1'b0;
       dir_cnt_q      <= '0;
       poll_cnt_q     <= '0;
     end else begin
@@ -593,6 +652,10 @@ module usb_ulpi_fs_serial
       int_armed_q    <= int_armed_d;
       ready_q        <= ready_d;
       fault_q        <= fault_d;
+      func_ok_q      <= func_ok_d;
+      ls_q           <= ls_d;
+      ls_val_q       <= ls_val_d;
+      hold_q         <= hold_d;
       dir_cnt_q      <= dir_cnt_d;
       poll_cnt_q     <= poll_cnt_d;
     end
@@ -719,16 +782,73 @@ module usb_ulpi_fs_serial
     // usb_tx_oe_i directly as well, as tx_active lags it by the synchroniser.
     assign echo_blank = usb_tx_oe_i || echo_q;
     assign rx_idle    = idle_q;
+
+    // The device's speed, from the line between transmits and their echoes (see the top). Before
+    // the first disconnect after reset the detection is armed, as nothing is known yet.
+    logic                 spd_look, spd_armed_d, spd_armed_q, spd_ls_d, spd_ls_q;
+    logic [1:0]           spd_line_q;
+    logic [SPD_CNT_W-1:0] spd_cnt_d, spd_cnt_q;
+
+    assign spd_look = serial_live_q && !tx_active && !echo_q;
+
+    always_comb begin
+      spd_armed_d = spd_armed_q;
+      spd_ls_d    = spd_ls_q;
+      spd_cnt_d   = spd_cnt_q;
+      if (!spd_look || {rx_dp_sync, rx_dm_sync} != spd_line_q) begin
+        spd_cnt_d = '0;
+      end else if (spd_cnt_q != SPD_CNT_W'(SpeedIdleCycles + SpeedSe0Cycles)) begin
+        spd_cnt_d = spd_cnt_q + 1'b1;
+      end
+      if (spd_look && {rx_dp_sync, rx_dm_sync} == spd_line_q) begin
+        if (rx_se0 && spd_cnt_q == SPD_CNT_W'(SpeedSe0Cycles)) begin
+          spd_armed_d = 1'b1;
+        end else if (!rx_se0 && spd_armed_q && spd_cnt_q == SPD_CNT_W'(SpeedIdleCycles)) begin
+          // 01 ({D+, D-}): low-speed idle; 10: full-speed idle; 11 (SE1) isn't an idle state.
+          if (spd_line_q != 2'b11) begin
+            spd_ls_d    = !rx_dp_sync;
+            spd_armed_d = 1'b0;
+          end
+        end
+      end
+    end
+
+    always_ff @(posedge ulpi_clk_i or negedge rst_ulpi_n) begin
+      if (!rst_ulpi_n) begin
+        spd_armed_q <= 1'b1;
+        spd_ls_q    <= 1'b0;
+        spd_line_q  <= 2'b00;
+        spd_cnt_q   <= '0;
+      end else begin
+        spd_armed_q <= spd_armed_d;
+        spd_ls_q    <= spd_ls_d;
+        spd_line_q  <= {rx_dp_sync, rx_dm_sync};
+        spd_cnt_q   <= spd_cnt_d;
+      end
+    end
+
+    assign ls_req = spd_ls_q;
   end else begin : gen_no_echo
     assign echo_blank = 1'b0;
     assign rx_idle    = 2'b00;
+    assign ls_req     = 1'b0;
   end
 
+  // Host, while the transceiver changes: the idle line of a device of the new speed (ls_req,
+  // which holds until the next device's speed is decided). The differential receiver
+  // (RX_RCV) shows D+ then.
+  logic [1:0] hold_line;
+  assign hold_line = ls_req ? 2'b01 : 2'b10;
+
   // usbdev (or the host controller) sees the PHY's receivers in serial mode, SE0 otherwise. For
-  // a host, the line before the transmit while its echo is blanked (RX_RCV follows D+ then).
-  assign usb_rx_dp_o      = serial_live_q && (echo_blank ? rx_idle[1] : ulpi_data_i[SERIAL_RX_DP]);
-  assign usb_rx_dn_o      = serial_live_q && (echo_blank ? rx_idle[0] : ulpi_data_i[SERIAL_RX_DM]);
-  assign usb_rx_d_o       = serial_live_q &&
+  // a host, the line before the transmit while its echo is blanked (RX_RCV follows D+ then), and
+  // the device's idle line while the transceiver changes.
+  assign usb_rx_dp_o      = hold_q ? hold_line[1] :
+                            serial_live_q && (echo_blank ? rx_idle[1] : ulpi_data_i[SERIAL_RX_DP]);
+  assign usb_rx_dn_o      = hold_q ? hold_line[0] :
+                            serial_live_q && (echo_blank ? rx_idle[0] : ulpi_data_i[SERIAL_RX_DM]);
+  assign usb_rx_d_o       = hold_q ? hold_line[1] :
+                            serial_live_q &&
                             (echo_blank ? rx_idle[1] : ulpi_data_i[SERIAL_RX_RCV]);
   assign usb_sense_o      = sess_q;
   assign usb_vbus_fault_o = fault_q;
@@ -749,7 +869,7 @@ module usb_ulpi_fs_serial
       StWaitPhy, StRelease:                          state_code = 3'd0;
       StWrOtg, StWrIntRise, StWrIntFall, StWrIfcClk: state_code = 3'd1;
       StRdSts, StRdLatch:                            state_code = 3'd2;
-      StSync, StWrCtl:                              state_code = 3'd3;
+      StSync, StWrCtl, StWrFunc:                     state_code = 3'd3;
       StWrIfcSer, StEnter:                           state_code = 3'd4;
       StSerial:                                      state_code = 3'd5;
       StExit:                                        state_code = 3'd6;
@@ -766,8 +886,11 @@ module usb_ulpi_fs_serial
   `ASSERT_KNOWN(DataOeKnown_A, ulpi_data_oe_o, ulpi_clk_i, !rst_ulpi_n)
   `ASSERT_KNOWN(SenseKnown_A, usb_sense_o, ulpi_clk_i, !rst_ulpi_n)
   `ASSERT_KNOWN(VbusFaultKnown_A, usb_vbus_fault_o, ulpi_clk_i, !rst_ulpi_n)
-  // A host leaves serial mode only to change the port power (or by a PHY reset).
-  `ASSERT(HostExitOnlyForPower_A, Host && state_q == StSerial && state_d == StExit |->
-          pullup_req != pullup_q, ulpi_clk_i, !rst_ulpi_n)
+  // A host leaves serial mode only to change the port power or the transceiver (or by a PHY
+  // reset).
+  `ASSERT(HostExitOnlyForPowerOrSpeed_A, Host && state_q == StSerial && state_d == StExit |->
+          pullup_req != pullup_q || ls_req != ls_q, ulpi_clk_i, !rst_ulpi_n)
+  // The device role never writes the host's FUNC_CTRL values.
+  `ASSERT(DeviceNoSpeed_A, !Host |-> state_q != StWrFunc && !hold_q, ulpi_clk_i, !rst_ulpi_n)
 
 endmodule : usb_ulpi_fs_serial
